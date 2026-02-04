@@ -1,5 +1,4 @@
-#ifndef CLOAKWORK_H
-#define CLOAKWORK_H
+#pragma once
 
 // Cloakwork advanced obfuscation library - header-only c++20 implementation
 // Comprehensive protection against static and dynamic analysis
@@ -150,6 +149,55 @@
         #undef CW_ENABLE_CONTROL_FLOW
     #endif
     #define CW_ENABLE_CONTROL_FLOW 0
+#endif
+
+// =================================================================
+// PLATFORM DETECTION
+// =================================================================
+
+#if CW_PLATFORM_WINDOWS || defined(_WIN64)
+    #define CW_PLATFORM_WINDOWS 1
+    #define CW_PLATFORM_MAC 0
+    #define CW_PLATFORM_LINUX 0
+#elif defined(__APPLE__) && defined(__MACH__)
+    #define CW_PLATFORM_WINDOWS 0
+    #define CW_PLATFORM_MAC 1
+    #define CW_PLATFORM_LINUX 0
+#elif defined(__linux__)
+    #define CW_PLATFORM_WINDOWS 0
+    #define CW_PLATFORM_MAC 0
+    #define CW_PLATFORM_LINUX 1
+#else
+    #define CW_PLATFORM_WINDOWS 0
+    #define CW_PLATFORM_MAC 0
+    #define CW_PLATFORM_LINUX 0
+#endif
+
+// Windows-only features are disabled on non-Windows platforms
+#if !CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
+    // Import hiding requires Windows PEB
+    #ifdef CW_ENABLE_IMPORT_HIDING
+        #undef CW_ENABLE_IMPORT_HIDING
+    #endif
+    #define CW_ENABLE_IMPORT_HIDING 0
+
+    // Direct syscalls are Windows-only
+    #ifdef CW_ENABLE_SYSCALLS
+        #undef CW_ENABLE_SYSCALLS
+    #endif
+    #define CW_ENABLE_SYSCALLS 0
+
+    // Anti-VM checks are Windows-specific
+    #ifdef CW_ENABLE_ANTI_VM
+        #undef CW_ENABLE_ANTI_VM
+    #endif
+    #define CW_ENABLE_ANTI_VM 0
+
+    // Integrity checks use VirtualQuery
+    #ifdef CW_ENABLE_INTEGRITY_CHECKS
+        #undef CW_ENABLE_INTEGRITY_CHECKS
+    #endif
+    #define CW_ENABLE_INTEGRITY_CHECKS 0
 #endif
 
 #ifndef CW_ENABLE_ALL
@@ -517,7 +565,7 @@
     #include <memory>
     #include <bit>
 
-    #ifdef _WIN32
+    #if CW_PLATFORM_WINDOWS
         #include <windows.h>
         #include <intrin.h>
         #include <winternl.h>
@@ -554,6 +602,20 @@
                 PVOID PatchInformation;
             };
         }
+    #elif CW_PLATFORM_MAC
+        #include <sys/types.h>
+        #include <sys/sysctl.h>
+        #include <sys/ptrace.h>
+        #include <unistd.h>
+        #include <mach/mach.h>
+        #include <mach/task.h>
+        #include <mach/mach_time.h>
+    #elif CW_PLATFORM_LINUX
+        #include <sys/types.h>
+        #include <sys/ptrace.h>
+        #include <unistd.h>
+        #include <fstream>
+        #include <string>
     #endif
 
     #define CW_ATOMIC(T) std::atomic<T>
@@ -944,7 +1006,7 @@ namespace cloakwork {
                 cloakwork_internal::kernel_free(pool_alloc);
             }
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             entropy ^= __rdtsc();
 
             // aslr makes these different per run
@@ -1258,7 +1320,7 @@ namespace cloakwork {
         namespace detail {
 
             CW_FORCEINLINE void* get_module_by_hash(uint32_t module_hash) {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
 #ifdef _WIN64
                     auto peb = reinterpret_cast<PEB*>(__readgsqword(0x60));
@@ -1288,7 +1350,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE void* get_proc_by_hash(void* module, uint32_t func_hash) {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 if (!module) return nullptr;
                 __try {
                     auto dos = static_cast<IMAGE_DOS_HEADER*>(module);
@@ -1400,7 +1462,7 @@ namespace cloakwork {
 
             return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             // PEB-only, no IAT import
             __try {
 #ifdef _WIN64
@@ -1418,6 +1480,30 @@ namespace cloakwork {
 #endif
             }
             __except(EXCEPTION_EXECUTE_HANDLER) {
+            }
+            return false;
+
+#elif CW_PLATFORM_MAC
+            // macOS: sysctl P_TRACED flag check
+            int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+            struct kinfo_proc info = {};
+            size_t size = sizeof(info);
+
+            if (sysctl(mib, 4, &info, &size, nullptr, 0) == 0) {
+                if (info.kp_proc.p_flag & P_TRACED) return true;
+            }
+            return false;
+
+#elif CW_PLATFORM_LINUX
+            // Linux: check /proc/self/status for TracerPid
+            std::ifstream status("/proc/self/status");
+            std::string line;
+            while (std::getline(status, line)) {
+                if (line.compare(0, 10, "TracerPid:") == 0) {
+                    int tracer_pid = std::stoi(line.substr(10));
+                    if (tracer_pid != 0) return true;
+                    break;
+                }
             }
             return false;
 #else
@@ -1456,7 +1542,7 @@ namespace cloakwork {
 
             return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             LARGE_INTEGER start, end, freq;
             QueryPerformanceFrequency(&freq);
 
@@ -1483,7 +1569,28 @@ namespace cloakwork {
             }
 
             return false;
+
+#elif CW_PLATFORM_MAC
+            // macOS: mach_absolute_time for high-precision timing
+            mach_timebase_info_data_t timebase;
+            mach_timebase_info(&timebase);
+
+            uint64_t start = mach_absolute_time();
+            func();
+            uint64_t end = mach_absolute_time();
+
+            uint64_t elapsed = end - start;
+            uint64_t elapsed_ns = elapsed * timebase.numer / timebase.denom;
+
+            // threshold is in microseconds, convert to nanoseconds
+            if (elapsed_ns > threshold * 1000) {
+                return true;
+            }
+
+            return false;
 #else
+            (void)func;
+            (void)threshold;
             return false;
 #endif
         }
@@ -1521,7 +1628,7 @@ namespace cloakwork {
             return (dr0 || dr1 || dr2 || dr3);
 #endif
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             // dynamically resolve GetThreadContext to avoid IAT entry
             {
                 auto kernel32 = detail::get_module_by_hash(CW_HASH_CI("kernel32.dll"));
@@ -1539,6 +1646,33 @@ namespace cloakwork {
                 }
             }
             return false;
+
+#elif CW_PLATFORM_MAC
+            // macOS: check exception ports for debugger attachment
+            mach_msg_type_number_t count = 0;
+            exception_mask_t masks[EXC_TYPES_COUNT];
+            mach_port_t ports[EXC_TYPES_COUNT];
+            exception_behavior_t behaviors[EXC_TYPES_COUNT];
+            thread_state_flavor_t flavors[EXC_TYPES_COUNT];
+
+            kern_return_t kr = task_get_exception_ports(
+                mach_task_self(),
+                EXC_MASK_ALL,
+                masks,
+                &count,
+                ports,
+                behaviors,
+                flavors
+            );
+
+            if (kr != KERN_SUCCESS) return false;
+
+            for (mach_msg_type_number_t i = 0; i < count; i++) {
+                if (MACH_PORT_VALID(ports[i])) {
+                    return true; // Exception port set = likely debugger
+                }
+            }
+            return false;
 #else
             return false;
 #endif
@@ -1549,7 +1683,7 @@ namespace cloakwork {
             CW_FORCEINLINE bool detect_hiding_tools() {
 #if CW_KERNEL_MODE
                 return false;
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
                 __try {
                     constexpr uint32_t hiding_dll_hashes[] = {
                         CW_HASH_CI("scylla_hide.dll"),
@@ -1658,7 +1792,7 @@ namespace cloakwork {
 
                 return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
                 __try {
                     typedef NTSTATUS (NTAPI* pNtQuerySystemInformation)(
                         ULONG SystemInformationClass,
@@ -1696,7 +1830,7 @@ namespace cloakwork {
                 // parent pid offset varies by windows version, skip in kernel
                 return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
                 __try {
                     auto kernel32 = detail::get_module_by_hash(CW_HASH_CI("kernel32.dll"));
                     if (!kernel32) return false;
@@ -1774,7 +1908,7 @@ namespace cloakwork {
                 if (!MmIsAddressValid(address)) return false;
                 return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
                 MEMORY_BASIC_INFORMATION mbi;
                 uint8_t* ptr = static_cast<uint8_t*>(address);
                 size_t remaining = size;
@@ -1799,7 +1933,7 @@ namespace cloakwork {
 #if CW_KERNEL_MODE
                 return false;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
                 __try {
                     auto advapi32 = detail::get_module_by_hash(CW_HASH_CI("advapi32.dll"));
                     if (!advapi32) return false;
@@ -1846,7 +1980,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool advanced_timing_check() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     LARGE_INTEGER freq, qpc_start, qpc_end;
                     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
@@ -1887,6 +2021,7 @@ namespace cloakwork {
         }
 
         CW_FORCEINLINE bool comprehensive_check() {
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
             __try {
                 if (is_debugger_present()) return true;
                 if (has_hardware_breakpoints()) return true;
@@ -1920,13 +2055,37 @@ namespace cloakwork {
             __except (EXCEPTION_EXECUTE_HANDLER) {
                 return false;
             }
+#else
+            // Cross-platform: simpler check without SEH
+            if (is_debugger_present()) return true;
+            if (has_hardware_breakpoints()) return true;
+
+            constexpr uint64_t timing_threshold = 40000 + (CW_RANDOM_CT() % 20000);
+            bool timing_suspicious = timing_check([]() {
+                volatile int dummy = 0;
+                for (int i = 0; i < 100; i++) {
+                    dummy += i;
+                    CW_COMPILER_BARRIER();
+                }
+            }, timing_threshold);
+
+            if (timing_suspicious) return true;
+
+            return false;
+#endif
         }
 
         CW_FORCEINLINE void inline_check() {
 #if CW_ANTI_DEBUG_RESPONSE == 1
             if (is_debugger_present() || has_hardware_breakpoints()) {
+#if CW_PLATFORM_WINDOWS
                 __debugbreak();
                 *(volatile int*)0 = 0;
+#elif CW_PLATFORM_MAC || CW_PLATFORM_LINUX
+                __builtin_trap();
+#else
+                *(volatile int*)0 = 0;
+#endif
             }
 #elif CW_ANTI_DEBUG_RESPONSE == 2
             // fake response - pretend to work but return garbage
@@ -1938,7 +2097,7 @@ namespace cloakwork {
         namespace anti_vm {
 
             CW_FORCEINLINE bool is_hypervisor_present() {
-#if defined(_WIN32)
+#if CW_PLATFORM_WINDOWS
                 int cpuInfo[4];
                 __cpuid(cpuInfo, 1);
                 return (cpuInfo[2] >> 31) & 1;  // hypervisor bit
@@ -1948,7 +2107,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool detect_vm_vendor() {
-#if defined(_WIN32)
+#if CW_PLATFORM_WINDOWS
                 __try {
                     int cpuInfo[4];
                     __cpuid(cpuInfo, 0x40000000);
@@ -1984,7 +2143,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool detect_low_resources() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     SYSTEM_INFO si;
                     GetSystemInfo(&si);
@@ -2007,7 +2166,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool detect_sandbox_dlls() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     constexpr uint32_t sandbox_dll_hashes[] = {
                         CW_HASH_CI("SbieDll.dll"),       // sandboxie
@@ -2075,7 +2234,7 @@ namespace cloakwork {
 
             // compile-time encrypted search strings + inline substr (no strstr in IAT)
             CW_FORCEINLINE bool detect_sandbox_names() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     char buffer[256];
                     DWORD size = sizeof(buffer);
@@ -2135,7 +2294,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool detect_vm_registry() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     auto advapi32 = detail::get_module_by_hash(CW_HASH_CI("advapi32.dll"));
                     if (!advapi32) return false;
@@ -2185,7 +2344,7 @@ namespace cloakwork {
             }
 
             CW_FORCEINLINE bool detect_vm_mac() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 __try {
                     // common VM MAC prefixes (first 3 bytes)
                     const uint8_t vmMacPrefixes[][3] = {
@@ -3077,7 +3236,7 @@ namespace cloakwork {
             CW_COMPILER_BARRIER();
             result = result && (result_a == result_b);
 
-#if defined(_WIN32)
+#if CW_PLATFORM_WINDOWS
             // rdtsc XOR with stack: (x | ~x) is always all-ones
             uint64_t tsc = __rdtsc();
             CW_COMPILER_BARRIER();
@@ -3299,7 +3458,7 @@ namespace cloakwork {
             // both values are runtime-only; the XOR and modular arithmetic
             // produce a result the optimizer cannot statically resolve
             CW_NOINLINE bool tsc_stack_true() {
-#if defined(_WIN32)
+#if CW_PLATFORM_WINDOWS
                 volatile int anchor = 0;
                 uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
                 uint64_t tsc = __rdtsc();
@@ -3327,13 +3486,13 @@ namespace cloakwork {
             // GetCurrentThreadId is a runtime call, and the transform chain
             // ensures the optimizer cannot prove the final comparison
             CW_NOINLINE bool tid_transform_true() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 uint32_t tid = GetCurrentThreadId();
                 CW_COMPILER_BARRIER();
                 // Collatz-like transform - non-invertible, runtime-dependent
                 uint32_t v = tid | 0x100u; // ensure nonzero
                 volatile uint32_t orig = v;
-                for (volatile int i = 0; i < 3; ++i) {
+                for (volatile int i = 0; i < 3; i = i + 1) {
                     v = (v & 1) ? (v * 3u + 1u) : (v >> 1);
                 }
                 CW_COMPILER_BARRIER();
@@ -3346,7 +3505,7 @@ namespace cloakwork {
                 CW_COMPILER_BARRIER();
                 uint32_t v = static_cast<uint32_t>(tid) | 0x100u;
                 volatile uint32_t orig = v;
-                for (volatile int i = 0; i < 3; ++i) {
+                for (volatile int i = 0; i < 3; i = i + 1) {
                     v = (v & 1) ? (v * 3u + 1u) : (v >> 1);
                 }
                 CW_COMPILER_BARRIER();
@@ -3423,7 +3582,7 @@ namespace cloakwork {
 
             // predicate 6: process/module base address through hash
             CW_NOINLINE bool module_hash_true() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
                 uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
                 CW_COMPILER_BARRIER();
                 uint32_t h = static_cast<uint32_t>(base);
@@ -3454,7 +3613,7 @@ namespace cloakwork {
             // two consecutive rdtsc calls always produce t2 >= t1 on the same core,
             // and the subtraction through volatile prevents constant folding
             CW_NOINLINE bool tsc_delta_true() {
-#if defined(_WIN32)
+#if CW_PLATFORM_WINDOWS
                 uint64_t t1 = __rdtsc();
                 CW_COMPILER_BARRIER();
                 volatile int dummy = 0;
@@ -3543,7 +3702,7 @@ namespace cloakwork {
                 while (iter < 64) {
                     uint32_t decoded = static_cast<uint32_t>(state) ^ XK;
                     CW_COMPILER_BARRIER();
-                    ++iter;
+                    iter = iter + 1;
 
                     switch (decoded) {
                         case S0: {
@@ -3596,7 +3755,7 @@ namespace cloakwork {
                         case S7: {
                             // fake loop block
                             volatile int acc = 0;
-                            for (volatile int i = 0; i < 3; ++i) acc += i;
+                            for (volatile int i = 0; i < 3; i = i + 1) acc += i;
                             CW_COMPILER_BARRIER();
                             state = S0 ^ XK;
                             break;
@@ -3768,7 +3927,7 @@ namespace cloakwork {
         CW_COMPILER_BARRIER(); \
         while (_cw_flat_run && _cw_flat_it < 16384u) { \
             uint32_t _cw_flat_d = static_cast<uint32_t>(_cw_flat_st); \
-            ++_cw_flat_it; \
+            _cw_flat_it = _cw_flat_it + 1; \
             CW_COMPILER_BARRIER(); \
             switch (_cw_flat_d) { \
                 /* dead block 0: hash-like computation */ \
@@ -3783,7 +3942,7 @@ namespace cloakwork {
                 /* dead block 1: accumulator loop */ \
                 case _CW_FLAT_DEAD(1): { \
                     volatile int _da = 0; \
-                    for (volatile int _di = 0; _di < 3; ++_di) \
+                    for (volatile int _di = 0; _di < 3; _di = _di + 1) \
                         _da = _da * 31 + _di; \
                     _cw_flat_st = _CW_FLAT_DEAD(2); \
                     break; \
@@ -3999,7 +4158,7 @@ namespace cloakwork {
             CW_COMPILER_BARRIER(); \
             while (_cw_flat_run && _cw_flat_it < 16384u) { \
                 uint32_t _cw_flat_d = static_cast<uint32_t>(_cw_flat_st); \
-                ++_cw_flat_it; \
+                _cw_flat_it = _cw_flat_it + 1; \
                 CW_COMPILER_BARRIER(); \
                 switch (_cw_flat_d) { \
                     case _CW_FLAT_DEAD(0): { \
@@ -4012,7 +4171,7 @@ namespace cloakwork {
                     } \
                     case _CW_FLAT_DEAD(1): { \
                         volatile int _da = 0; \
-                        for (volatile int _di = 0; _di < 3; ++_di) \
+                        for (volatile int _di = 0; _di < 3; _di = _di + 1) \
                             _da = _da * 31 + _di; \
                         _cw_flat_st = _CW_FLAT_DEAD(2); \
                         break; \
@@ -4110,7 +4269,7 @@ namespace cloakwork {
             CW_COMPILER_BARRIER(); \
             while (_cw_flat_run && _cw_flat_it < 16384u) { \
                 uint32_t _cw_flat_d = static_cast<uint32_t>(_cw_flat_st); \
-                ++_cw_flat_it; \
+                _cw_flat_it = _cw_flat_it + 1; \
                 CW_COMPILER_BARRIER(); \
                 switch (_cw_flat_d) { \
                     case _CW_FLAT_DEAD(0): { \
@@ -4123,7 +4282,7 @@ namespace cloakwork {
                     } \
                     case _CW_FLAT_DEAD(1): { \
                         volatile int _da = 0; \
-                        for (volatile int _di = 0; _di < 3; ++_di) \
+                        for (volatile int _di = 0; _di < 3; _di = _di + 1) \
                             _da = _da * 31 + _di; \
                         _cw_flat_st = _CW_FLAT_DEAD(2); \
                         break; \
@@ -4763,7 +4922,7 @@ namespace cloakwork {
                 void* target_mod = nullptr;
 
                 // inline PEB walk to avoid circular dependency with getModuleBase
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
 #ifdef _WIN64
                 auto peb = reinterpret_cast<PEB*>(__readgsqword(0x60));
 #else
@@ -4892,7 +5051,7 @@ namespace cloakwork {
 
             return nullptr;
 
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             __try {
 #ifdef _WIN64
                 auto peb = reinterpret_cast<PEB*>(__readgsqword(0x60));
@@ -4998,7 +5157,7 @@ namespace cloakwork {
 #if CW_KERNEL_MODE
             if (!MmIsAddressValid(module)) return nullptr;
             return walkExportTable(module, funcHash);
-#elif defined(_WIN32)
+#elif CW_PLATFORM_WINDOWS
             __try {
                 return walkExportTable(module, funcHash);
             }
@@ -5044,7 +5203,7 @@ namespace cloakwork {
 
         // extract syscall number from ntdll stub with halo's gate fallback
         CW_FORCEINLINE uint32_t getSyscallNumber(uint32_t funcHash) {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
             __try {
                 void* ntdll = imports::getModuleBase(CW_HASH_CI("ntdll.dll"));
                 if (!ntdll) return SYSCALL_ERROR;
@@ -5418,7 +5577,7 @@ namespace cloakwork {
 
         // find a "ret" (0xC3) gadget in ntdll's executable section
         CW_FORCEINLINE void* findRetGadget() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
             __try {
                 void* ntdll = imports::getModuleBase(CW_HASH_CI("ntdll.dll"));
                 if (!ntdll) return nullptr;
@@ -5611,7 +5770,7 @@ namespace cloakwork {
 
         // zero DOS header, NT headers, and section table to prevent dumping
         CW_FORCEINLINE bool erase_pe_header() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
             __try {
                 HMODULE module = GetModuleHandleA(nullptr);
                 if (!module) return false;
@@ -5678,7 +5837,7 @@ namespace cloakwork {
 #endif
     }
 
-#if CW_ENABLE_ANTI_DEBUG && defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_ENABLE_ANTI_DEBUG && CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
     namespace anti_debug {
         namespace enhanced {
 
@@ -5810,7 +5969,7 @@ namespace cloakwork {
     namespace iat_scrub {
 
         CW_FORCEINLINE bool scrub_debug_imports() {
-#if defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
             __try {
                 HMODULE module = GetModuleHandleA(nullptr);
                 if (!module) return false;
@@ -5881,7 +6040,7 @@ namespace cloakwork {
 
     #define CW_SCRUB_DEBUG_IMPORTS() (cloakwork::iat_scrub::scrub_debug_imports())
 
-#if CW_ENABLE_ANTI_DEBUG && defined(_WIN32) && !CW_KERNEL_MODE
+#if CW_ENABLE_ANTI_DEBUG && CW_PLATFORM_WINDOWS && !CW_KERNEL_MODE
     #define CW_HIDE_THREAD() (cloakwork::anti_debug::enhanced::hide_from_debugger())
     #define CW_CHECK_DEBUG_PORT() (cloakwork::anti_debug::enhanced::check_debug_port())
 #else
@@ -5965,5 +6124,3 @@ namespace cloakwork {
 #ifdef _MSC_VER
     #pragma warning(pop)
 #endif
-
-#endif // CLOAKWORK_H
