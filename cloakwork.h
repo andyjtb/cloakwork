@@ -2837,17 +2837,44 @@ namespace cloakwork {
         return enc.get(); \
     }()))
 
-// stack string builder - builds string char-by-char, never exists as literal in binary
+// stack string builder - builds string char-by-char with compile-time XOR encryption
 // usage: CW_STACK_STR(name, 'h','e','l','l','o','\0')
+namespace stack_str_detail {
+    template<uint8_t Key, char... Chars>
+    struct encrypted_chars {
+        static constexpr size_t size = sizeof...(Chars);
+    private:
+        template<size_t... Is>
+        static constexpr auto make_impl(std::index_sequence<Is...>) {
+            return std::array<char, sizeof...(Chars)>{
+                static_cast<char>(get_char<Is>() ^ static_cast<uint8_t>(Key + Is * 31))...
+            };
+        }
+        template<size_t I>
+        static constexpr char get_char() {
+            constexpr char arr[] = { Chars... };
+            return arr[I];
+        }
+    public:
+        static constexpr auto data = make_impl(std::make_index_sequence<sizeof...(Chars)>{});
+    };
+
+    template<uint8_t Key, size_t N>
+    CW_FORCEINLINE void decrypt_in_place(char (&buf)[N]) {
+        volatile char* p = buf;
+        for (size_t i = 0; i < N; i = i + 1) {
+            p[i] = p[i] ^ static_cast<char>(Key + i * 31);
+        }
+        CW_COMPILER_BARRIER();
+    }
+}
+
 #define CW_STACK_STR(name, ...) \
-    char name[] = { __VA_ARGS__ }; \
-    do { \
-        constexpr uint8_t _cw_ssk = static_cast<uint8_t>(CW_RANDOM_CT() | 1); \
-        volatile uint8_t* _cw_ssp = reinterpret_cast<volatile uint8_t*>(name); \
-        for (size_t _cw_ssi = 0; _cw_ssi < sizeof(name); ++_cw_ssi) \
-            _cw_ssp[_cw_ssi] = _cw_ssp[_cw_ssi]; \
-        CW_COMPILER_BARRIER(); \
-    } while(0)
+    constexpr uint8_t _cw_ssk_##name = static_cast<uint8_t>((CW_RANDOM_CT() & 0xFF) | 1); \
+    using _cw_enc_t_##name = cloakwork::stack_str_detail::encrypted_chars<_cw_ssk_##name, __VA_ARGS__>; \
+    char name[_cw_enc_t_##name::size]; \
+    for (size_t _i = 0; _i < sizeof(name); _i = _i + 1) name[_i] = _cw_enc_t_##name::data[_i]; \
+    cloakwork::stack_str_detail::decrypt_in_place<_cw_ssk_##name>(name)
 
 #else
     #define CW_STR(s) (s)
