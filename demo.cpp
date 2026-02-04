@@ -532,6 +532,7 @@ int main() {
 
     std::cout << std::endl;
 
+#if CW_PLATFORM_WINDOWS
     // ==================================================================
     // 15. IMPORT HIDING / DYNAMIC API RESOLUTION
     // ==================================================================
@@ -608,6 +609,9 @@ int main() {
     }
 
     std::cout << std::endl;
+#else
+    std::cout << CW_STR("[15-17] Import Hiding, Syscalls, and Anti-VM demos are Windows-only") << std::endl << std::endl;
+#endif
 
     // ==================================================================
     // 18. OBFUSCATED COMPARISONS
@@ -675,6 +679,7 @@ int main() {
 
     std::cout << std::endl;
 
+#if CW_PLATFORM_WINDOWS
     // ==================================================================
     // 22. INTEGRITY VERIFICATION
     // ==================================================================
@@ -694,6 +699,9 @@ int main() {
     std::cout << CW_STR("   all functions clean: ") << (all_clean ? "yes" : CW_STR("NO - hooks detected!")) << std::endl;
 
     std::cout << std::endl;
+#else
+    std::cout << CW_STR("[22] Integrity Verification demo is Windows-only") << std::endl << std::endl;
+#endif
 
     // ==================================================================
     // 23. STACK STRING BUILDER
@@ -708,6 +716,7 @@ int main() {
 
     std::cout << std::endl;
 
+#if CW_PLATFORM_WINDOWS
     // ==================================================================
     // 24. PE HEADER ERASURE
     // ==================================================================
@@ -749,6 +758,9 @@ int main() {
     std::cout << CW_STR("   (syscall executed through ntdll gadget - return address points to ntdll)") << std::endl;
 
     std::cout << std::endl;
+#else
+    std::cout << CW_STR("[24-26] PE Header Erasure, Enhanced Anti-Debug, and Syscalls demos are Windows-only") << std::endl << std::endl;
+#endif
 
     // ==================================================================
     // 27. ENCRYPTED MESSAGE OUTPUT
